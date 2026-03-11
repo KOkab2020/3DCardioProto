@@ -1,0 +1,1040 @@
+# ============================================================
+# Enhanced CardioProto-SegNet
+# - Proposed model: 5-Fold Cross-Validation
+# - Ablation study: single holdout split only
+# - Deep Supervision
+# - All plots displayed inline (no plot saving)
+# ============================================================
+
+# Optional:
+# !pip -q install nibabel pydicom scikit-learn scipy
+
+import os
+import re
+import math
+import gc
+import random
+import warnings
+from dataclasses import dataclass
+from typing import Tuple
+
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+import nibabel as nib
+import pydicom
+
+from sklearn.model_selection import KFold, train_test_split
+from sklearn.metrics import (
+    roc_auc_score, roc_curve,
+    precision_recall_curve, auc
+)
+from sklearn.calibration import calibration_curve
+
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+
+# ============================================================
+# CONFIG
+# ============================================================
+
+@dataclass
+class CFG:
+    DATA_ROOT: str = "/kaggle/working/myocardial_perfusion_spect/1.0.0"
+    OUT_DIR: str = "/kaggle/working/enhanced_cardioprotosegnet"
+
+    SEED: int = 42
+    DEVICE: str = "cuda" if torch.cuda.is_available() else "cpu"
+
+    TARGET_SHAPE: Tuple[int, int, int] = (48, 64, 64)   # D,H,W
+    BATCH_SIZE: int = 2
+    NUM_WORKERS: int = 2
+
+    EPOCHS: int = 50
+    LR: float = 8e-4
+    WD: float = 1e-4
+
+    AMP: bool = True
+    PIN_MEMORY: bool = True
+
+    N_FOLDS: int = 5
+    PATIENCE: int = 10
+
+    HOLDOUT_VAL_SIZE: float = 0.20  # for ablation only
+
+    # Loss weights
+    W_BCE: float = 0.35
+    W_DICE: float = 0.65
+    W_DEEP_SUP: float = 0.25
+
+    # evaluation
+    THRESHOLD: float = 0.5
+    MAX_VOXELS_FOR_CURVES: int = 300000
+
+cfg = CFG()
+os.makedirs(cfg.OUT_DIR, exist_ok=True)
+
+# ============================================================
+# SEED
+# ============================================================
+
+def seed_everything(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+seed_everything(cfg.SEED)
+
+# ============================================================
+# PATH HELPERS
+# ============================================================
+
+def find_dir_by_name(root, target_name):
+    matches = []
+    for r, dirs, _ in os.walk(root):
+        for d in dirs:
+            if d.lower() == target_name.lower():
+                matches.append(os.path.join(r, d))
+    return matches[0] if matches else None
+
+def strip_nii_ext(path):
+    name = os.path.basename(path)
+    if name.endswith(".nii.gz"):
+        return name[:-7]
+    if name.endswith(".nii"):
+        return name[:-4]
+    return name
+
+def mask_to_uid(mask_path):
+    stem = strip_nii_ext(mask_path)
+    return re.sub(r"_mask$", "", stem, flags=re.IGNORECASE)
+
+def list_mask_files(nifti_dir):
+    out = []
+    for r, _, files in os.walk(nifti_dir):
+        for f in files:
+            if (f.endswith(".nii") or f.endswith(".nii.gz")) and "_mask" in f.lower():
+                out.append(os.path.join(r, f))
+    return sorted(out)
+
+def list_dicom_files_flat(dicom_dir):
+    out = []
+    for r, _, files in os.walk(dicom_dir):
+        for f in files:
+            fp = os.path.join(r, f)
+            if f.lower().endswith(".dcm"):
+                out.append(fp)
+            else:
+                try:
+                    _ = pydicom.dcmread(fp, stop_before_pixels=True, force=True)
+                    out.append(fp)
+                except:
+                    pass
+    return sorted(out)
+
+# ============================================================
+# DATA PAIRING
+# ============================================================
+
+def build_dataframe(cfg):
+    nifti_dir = find_dir_by_name(cfg.DATA_ROOT, "NIfTI")
+    dicom_dir = find_dir_by_name(cfg.DATA_ROOT, "DICOM")
+
+    if nifti_dir is None:
+        raise FileNotFoundError("NIfTI directory not found.")
+    if dicom_dir is None:
+        raise FileNotFoundError("DICOM directory not found.")
+
+    mask_files = list_mask_files(nifti_dir)
+    dicom_files = list_dicom_files_flat(dicom_dir)
+
+    print(f"Mask files found : {len(mask_files)}")
+    print(f"DICOM files found: {len(dicom_files)}")
+
+    dicom_map = {}
+    for dp in dicom_files:
+        stem = os.path.splitext(os.path.basename(dp))[0]
+        dicom_map[stem] = dp
+
+    rows = []
+    unmatched = []
+    for mp in mask_files:
+        uid = mask_to_uid(mp)
+        dp = dicom_map.get(uid, None)
+        if dp is None:
+            unmatched.append(mp)
+            continue
+        rows.append({
+            "patient_id": uid,
+            "dicom_path": dp,
+            "mask_path": mp
+        })
+
+    df = pd.DataFrame(rows)
+    print(f"Matched pairs  : {len(df)}")
+    print(f"Unmatched masks: {len(unmatched)}")
+
+    if len(df) == 0:
+        raise RuntimeError("No DICOM files matched the mask UIDs.")
+
+    return df
+
+# ============================================================
+# IO + PREPROCESSING
+# ============================================================
+
+def load_dicom_volume(dicom_path):
+    ds = pydicom.dcmread(dicom_path, force=True)
+    arr = ds.pixel_array.astype(np.float32)
+
+    if arr.ndim == 2:
+        arr = arr[np.newaxis, ...]
+    elif arr.ndim == 3:
+        pass
+    else:
+        raise ValueError(f"Unsupported DICOM shape: {arr.shape}")
+    return arr
+
+def normalize_volume(x):
+    x = x.astype(np.float32)
+    nz = x[x > 0]
+    if len(nz) > 10:
+        mean = nz.mean()
+        std = nz.std() + 1e-6
+    else:
+        mean = x.mean()
+        std = x.std() + 1e-6
+    return (x - mean) / std
+
+def resize_3d_torch(volume_np, out_shape, mode="trilinear"):
+    t = torch.from_numpy(volume_np).unsqueeze(0).unsqueeze(0).float()
+    if mode == "nearest":
+        t = F.interpolate(t, size=out_shape, mode=mode)
+    else:
+        t = F.interpolate(t, size=out_shape, mode=mode, align_corners=False)
+    return t.squeeze(0).squeeze(0).numpy()
+
+# ============================================================
+# DATASET
+# ============================================================
+
+class MPSDataset(Dataset):
+    def __init__(self, df, cfg, training=False):
+        self.df = df.reset_index(drop=True)
+        self.cfg = cfg
+        self.training = training
+
+    def __len__(self):
+        return len(self.df)
+
+    def augment(self, vol, mask):
+        if random.random() < 0.5:
+            vol = np.flip(vol, axis=2).copy()
+            mask = np.flip(mask, axis=2).copy()
+        if random.random() < 0.5:
+            vol = np.flip(vol, axis=1).copy()
+            mask = np.flip(mask, axis=1).copy()
+        return vol, mask
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+
+        vol = load_dicom_volume(row["dicom_path"]).astype(np.float32)
+        mask = nib.load(row["mask_path"]).get_fdata().astype(np.float32)
+
+        vol = normalize_volume(vol)
+        mask = (mask > 0).astype(np.float32)
+
+        vol = resize_3d_torch(vol, self.cfg.TARGET_SHAPE, mode="trilinear")
+        mask = resize_3d_torch(mask, self.cfg.TARGET_SHAPE, mode="nearest")
+
+        if self.training:
+            vol, mask = self.augment(vol, mask)
+
+        vol = np.expand_dims(vol, 0)
+        mask = np.expand_dims(mask, 0)
+
+        clinical = np.zeros((6,), dtype=np.float32)
+
+        return {
+            "image": torch.tensor(vol, dtype=torch.float32),
+            "mask": torch.tensor(mask, dtype=torch.float32),
+            "clinical": torch.tensor(clinical, dtype=torch.float32),
+            "patient_id": str(row["patient_id"])
+        }
+
+# ============================================================
+# METRICS
+# ============================================================
+
+def dice_from_probs(probs, targets, thr=0.5, eps=1e-6):
+    preds = (probs > thr).float()
+    targets = targets.float()
+    dims = tuple(range(1, preds.ndim))
+    inter = (preds * targets).sum(dim=dims)
+    denom = preds.sum(dim=dims) + targets.sum(dim=dims)
+    dice = (2 * inter + eps) / (denom + eps)
+    return dice.mean().item()
+
+def iou_from_probs(probs, targets, thr=0.5, eps=1e-6):
+    preds = (probs > thr).float()
+    targets = targets.float()
+    dims = tuple(range(1, preds.ndim))
+    inter = (preds * targets).sum(dim=dims)
+    union = preds.sum(dim=dims) + targets.sum(dim=dims) - inter
+    iou = (inter + eps) / (union + eps)
+    return iou.mean().item()
+
+def pixel_accuracy_from_probs(probs, targets, thr=0.5):
+    preds = (probs > thr).float()
+    return (preds == targets).float().mean().item()
+
+def soft_dice_loss(logits, targets, eps=1e-6):
+    probs = torch.sigmoid(logits)
+    dims = tuple(range(1, probs.ndim))
+    inter = (probs * targets).sum(dim=dims)
+    denom = probs.sum(dim=dims) + targets.sum(dim=dims)
+    dice = (2 * inter + eps) / (denom + eps)
+    return 1 - dice.mean()
+
+class DiceBCELoss(nn.Module):
+    def __init__(self, w_bce=0.35, w_dice=0.65):
+        super().__init__()
+        self.bce = nn.BCEWithLogitsLoss()
+        self.w_bce = w_bce
+        self.w_dice = w_dice
+
+    def forward(self, logits, targets):
+        bce = self.bce(logits, targets)
+        dice = soft_dice_loss(logits, targets)
+        return self.w_bce * bce + self.w_dice * dice
+
+# ============================================================
+# MODEL
+# ============================================================
+
+class ConvNormAct(nn.Module):
+    def __init__(self, in_ch, out_ch, k=3, s=1, p=1):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv3d(in_ch, out_ch, k, s, p, bias=False),
+            nn.InstanceNorm3d(out_ch, affine=True),
+            nn.SiLU(inplace=True)
+        )
+    def forward(self, x):
+        return self.block(x)
+
+class ResidualBlock3D(nn.Module):
+    def __init__(self, in_ch, out_ch, stride=1):
+        super().__init__()
+        self.conv1 = ConvNormAct(in_ch, out_ch, 3, stride, 1)
+        self.conv2 = nn.Sequential(
+            nn.Conv3d(out_ch, out_ch, 3, 1, 1, bias=False),
+            nn.InstanceNorm3d(out_ch, affine=True)
+        )
+        self.act = nn.SiLU(inplace=True)
+        if in_ch != out_ch or stride != 1:
+            self.skip = nn.Sequential(
+                nn.Conv3d(in_ch, out_ch, 1, stride, 0, bias=False),
+                nn.InstanceNorm3d(out_ch, affine=True)
+            )
+        else:
+            self.skip = nn.Identity()
+
+    def forward(self, x):
+        identity = self.skip(x)
+        x = self.conv1(x)
+        x = self.conv2(x)
+        return self.act(x + identity)
+
+class SEBlock3D(nn.Module):
+    def __init__(self, ch, r=8):
+        super().__init__()
+        hidden = max(ch // r, 4)
+        self.fc = nn.Sequential(
+            nn.AdaptiveAvgPool3d(1),
+            nn.Conv3d(ch, hidden, 1),
+            nn.SiLU(inplace=True),
+            nn.Conv3d(hidden, ch, 1),
+            nn.Sigmoid()
+        )
+    def forward(self, x):
+        return x * self.fc(x)
+
+class EncoderStage(nn.Module):
+    def __init__(self, in_ch, out_ch, down=True, use_residual=True):
+        super().__init__()
+        stride = 2 if down else 1
+        if use_residual:
+            self.block = nn.Sequential(
+                ResidualBlock3D(in_ch, out_ch, stride=stride),
+                ResidualBlock3D(out_ch, out_ch, stride=1),
+                SEBlock3D(out_ch)
+            )
+        else:
+            self.block = nn.Sequential(
+                ConvNormAct(in_ch, out_ch, 3, stride, 1),
+                ConvNormAct(out_ch, out_ch, 3, 1, 1),
+                SEBlock3D(out_ch)
+            )
+    def forward(self, x):
+        return self.block(x)
+
+class ClinicalEncoder(nn.Module):
+    def __init__(self, in_dim=6, hidden=64, out_dim=128):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.SiLU(inplace=True),
+            nn.Dropout(0.1),
+            nn.Linear(hidden, out_dim),
+            nn.LayerNorm(out_dim),
+            nn.SiLU(inplace=True)
+        )
+    def forward(self, x):
+        return self.net(x)
+
+class CrossModalGatedFusion(nn.Module):
+    def __init__(self, img_ch, clin_dim):
+        super().__init__()
+        self.scale = nn.Linear(clin_dim, img_ch)
+        self.shift = nn.Linear(clin_dim, img_ch)
+        self.gate  = nn.Linear(clin_dim, img_ch)
+
+    def forward(self, img_feat, clin_feat):
+        scale = self.scale(clin_feat).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        shift = self.shift(clin_feat).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        gate = torch.sigmoid(self.gate(clin_feat)).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        mod = img_feat * (1 + scale) + shift
+        return gate * mod + (1 - gate) * img_feat
+
+class UpBlock3D(nn.Module):
+    def __init__(self, in_ch, skip_ch, out_ch):
+        super().__init__()
+        self.up = nn.ConvTranspose3d(in_ch, out_ch, 2, 2)
+        self.conv = nn.Sequential(
+            ResidualBlock3D(out_ch + skip_ch, out_ch),
+            SEBlock3D(out_ch)
+        )
+    def forward(self, x, skip):
+        x = self.up(x)
+        if x.shape[-3:] != skip.shape[-3:]:
+            x = F.interpolate(x, size=skip.shape[-3:], mode="trilinear", align_corners=False)
+        x = torch.cat([x, skip], dim=1)
+        return self.conv(x)
+
+class EnhancedCardioProtoSegNet(nn.Module):
+    def __init__(self, base=24, use_residual=True, use_prototype=True, wider=False, deeper=False):
+        super().__init__()
+
+        if wider:
+            base = int(base * 1.5)
+
+        self.use_prototype = use_prototype
+        self.deeper = deeper
+
+        self.stem = nn.Sequential(
+            ConvNormAct(1, base, 3, 1, 1),
+            ResidualBlock3D(base, base)
+        )
+
+        self.enc1 = EncoderStage(base, base * 2, down=True, use_residual=use_residual)
+        self.enc2 = EncoderStage(base * 2, base * 4, down=True, use_residual=use_residual)
+        self.enc3 = EncoderStage(base * 4, base * 8, down=True, use_residual=use_residual)
+
+        if deeper:
+            self.enc4 = EncoderStage(base * 8, base * 12, down=True, use_residual=use_residual)
+            bottleneck_ch = base * 12
+        else:
+            bottleneck_ch = base * 8
+
+        self.clinical_encoder = ClinicalEncoder(in_dim=6, hidden=64, out_dim=bottleneck_ch)
+        self.fusion = CrossModalGatedFusion(img_ch=bottleneck_ch, clin_dim=bottleneck_ch)
+
+        self.prototype_tokens = nn.Parameter(torch.randn(4, bottleneck_ch))
+        self.proto_proj = nn.Linear(bottleneck_ch, bottleneck_ch)
+
+        if deeper:
+            self.dec3 = UpBlock3D(base * 12, base * 8, base * 8)
+            self.dec2 = UpBlock3D(base * 8, base * 4, base * 4)
+        else:
+            self.dec2 = UpBlock3D(base * 8, base * 4, base * 4)
+
+        self.dec1 = UpBlock3D(base * 4, base * 2, base * 2)
+        self.dec0 = UpBlock3D(base * 2, base, base)
+
+        self.seg_head = nn.Conv3d(base, 1, 1)
+        self.ds_head2 = nn.Conv3d(base * 4, 1, 1)
+        self.ds_head1 = nn.Conv3d(base * 2, 1, 1)
+
+    def prototype_refine(self, x):
+        if not self.use_prototype:
+            return x
+        B, C, D, H, W = x.shape
+        pooled = F.adaptive_avg_pool3d(x, 1).flatten(1)
+        proto = self.proto_proj(self.prototype_tokens)
+        attn = torch.softmax((pooled @ proto.t()) / math.sqrt(C), dim=-1)
+        proto_mix = (attn @ proto).view(B, C, 1, 1, 1)
+        return x + proto_mix
+
+    def forward(self, image, clinical):
+        s0 = self.stem(image)
+        s1 = self.enc1(s0)
+        s2 = self.enc2(s1)
+        x = self.enc3(s2)
+
+        if self.deeper:
+            s3 = x
+            x = self.enc4(x)
+
+        clin = self.clinical_encoder(clinical)
+        x = self.fusion(x, clin)
+        x = self.prototype_refine(x)
+
+        if self.deeper:
+            x = self.dec3(x, s3)
+
+        x2 = self.dec2(x, s2)
+        x1 = self.dec1(x2, s1)
+        x0 = self.dec0(x1, s0)
+
+        ds2 = self.ds_head2(x2)
+        ds1 = self.ds_head1(x1)
+        out = self.seg_head(x0)
+
+        return {
+            "seg_logits": out,
+            "ds2": ds2,
+            "ds1": ds1
+        }
+
+# ============================================================
+# LOSS
+# ============================================================
+
+class DeepSupervisionLoss(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.main_loss = DiceBCELoss(cfg.W_BCE, cfg.W_DICE)
+
+    def forward(self, outputs, target):
+        main = self.main_loss(outputs["seg_logits"], target)
+
+        t2 = F.interpolate(target, size=outputs["ds2"].shape[-3:], mode="nearest")
+        t1 = F.interpolate(target, size=outputs["ds1"].shape[-3:], mode="nearest")
+
+        ds2 = self.main_loss(outputs["ds2"], t2)
+        ds1 = self.main_loss(outputs["ds1"], t1)
+
+        total = main + self.cfg.W_DEEP_SUP * (0.5 * ds2 + 0.5 * ds1)
+        return total
+
+# ============================================================
+# TRAIN / EVAL
+# ============================================================
+
+def move_batch_to_device(batch, device):
+    out = {}
+    for k, v in batch.items():
+        if torch.is_tensor(v):
+            out[k] = v.to(device, non_blocking=True)
+        else:
+            out[k] = v
+    return out
+
+def collect_voxel_probs_targets(probs, targets, max_voxels=300000):
+    p = probs.detach().cpu().numpy().reshape(-1)
+    t = targets.detach().cpu().numpy().reshape(-1)
+
+    if len(p) > max_voxels:
+        idx = np.random.choice(len(p), max_voxels, replace=False)
+        p = p[idx]
+        t = t[idx]
+    return p, t
+
+def run_one_epoch(model, loader, criterion, optimizer=None, scaler=None, device="cuda", collect_curves=False):
+    training = optimizer is not None
+    model.train(training)
+
+    losses, dices, ious, accs = [], [], [], []
+
+    all_probs = []
+    all_targets = []
+
+    for batch in loader:
+        batch = move_batch_to_device(batch, device)
+
+        with torch.cuda.amp.autocast(enabled=(cfg.AMP and device.startswith("cuda"))):
+            outputs = model(batch["image"], batch["clinical"])
+            loss = criterion(outputs, batch["mask"])
+
+        if training:
+            optimizer.zero_grad(set_to_none=True)
+            if scaler is not None and cfg.AMP and device.startswith("cuda"):
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+
+        probs = torch.sigmoid(outputs["seg_logits"])
+
+        losses.append(loss.item())
+        dices.append(dice_from_probs(probs, batch["mask"], cfg.THRESHOLD))
+        ious.append(iou_from_probs(probs, batch["mask"], cfg.THRESHOLD))
+        accs.append(pixel_accuracy_from_probs(probs, batch["mask"], cfg.THRESHOLD))
+
+        if collect_curves:
+            p, t = collect_voxel_probs_targets(
+                probs, batch["mask"],
+                max_voxels=max(1, cfg.MAX_VOXELS_FOR_CURVES // max(1, len(loader)))
+            )
+            all_probs.append(p)
+            all_targets.append(t)
+
+    result = {
+        "loss": float(np.mean(losses)),
+        "dice": float(np.mean(dices)),
+        "iou": float(np.mean(ious)),
+        "acc": float(np.mean(accs)),
+    }
+
+    if collect_curves:
+        if len(all_probs) > 0:
+            result["probs"] = np.concatenate(all_probs)
+            result["targets"] = np.concatenate(all_targets).astype(np.int32)
+        else:
+            result["probs"] = np.array([])
+            result["targets"] = np.array([])
+    return result
+
+# ============================================================
+# DISPLAY PLOTS ONLY
+# ============================================================
+
+def show_curve_plot(history_df, title_prefix=""):
+    for metric in ["loss", "dice", "iou", "acc"]:
+        plt.figure(figsize=(7, 5))
+        plt.plot(history_df["epoch"], history_df[f"train_{metric}"], label=f"Train {metric}")
+        plt.plot(history_df["epoch"], history_df[f"val_{metric}"], label=f"Val {metric}")
+        plt.xlabel("Epoch")
+        plt.ylabel(metric.capitalize())
+        plt.title(f"{title_prefix}{metric.capitalize()} Curve")
+        plt.legend()
+        plt.tight_layout()
+        plt.show()
+
+def show_roc_pr_plots(probs, targets, title_prefix=""):
+    if len(np.unique(targets)) < 2:
+        print(f"{title_prefix}ROC/PR skipped: only one class present.")
+        return np.nan, np.nan
+
+    fpr, tpr, _ = roc_curve(targets, probs)
+    precision, recall, _ = precision_recall_curve(targets, probs)
+    roc_auc = roc_auc_score(targets, probs)
+    pr_auc = auc(recall, precision)
+
+    plt.figure(figsize=(6, 5))
+    plt.plot(fpr, tpr, label=f"AUC={roc_auc:.4f}")
+    plt.plot([0, 1], [0, 1], linestyle="--")
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+    plt.title(f"{title_prefix}Voxel-level ROC Curve")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+    plt.figure(figsize=(6, 5))
+    plt.plot(recall, precision, label=f"AUPR={pr_auc:.4f}")
+    plt.xlabel("Recall")
+    plt.ylabel("Precision")
+    plt.title(f"{title_prefix}Voxel-level Precision-Recall Curve")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+    return roc_auc, pr_auc
+
+def show_probability_histogram(probs, targets, title_prefix=""):
+    pos = probs[targets == 1]
+    neg = probs[targets == 0]
+
+    plt.figure(figsize=(7, 5))
+    plt.hist(pos, bins=40, alpha=0.6, label="Positive voxels", density=True)
+    plt.hist(neg, bins=40, alpha=0.6, label="Negative voxels", density=True)
+    plt.axvline(cfg.THRESHOLD, linestyle="--")
+    plt.xlabel("Predicted probability")
+    plt.ylabel("Density")
+    plt.title(f"{title_prefix}Probability Histogram")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+def show_calibration_plot(probs, targets, title_prefix=""):
+    if len(np.unique(targets)) < 2:
+        print(f"{title_prefix}Calibration skipped: only one class present.")
+        return
+    frac_pos, mean_pred = calibration_curve(targets, probs, n_bins=10, strategy="uniform")
+    plt.figure(figsize=(6, 5))
+    plt.plot(mean_pred, frac_pos, marker="o", label="Model")
+    plt.plot([0, 1], [0, 1], linestyle="--", label="Perfect calibration")
+    plt.xlabel("Mean predicted probability")
+    plt.ylabel("Fraction of positives")
+    plt.title(f"{title_prefix}Calibration / Reliability Curve")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+def show_class_conditioned_violin(probs, targets, title="Class-Conditioned Probability Distributions"):
+    pos = probs[targets == 1]
+    neg = probs[targets == 0]
+
+    plt.figure(figsize=(6, 5))
+    plt.violinplot([pos, neg], positions=[1, 2], showmeans=False, showmedians=True, widths=0.8)
+    plt.xticks([1, 2], ["Pos", "Neg"])
+    plt.ylabel("Probs")
+    plt.xlabel("Class")
+    plt.title(title)
+    plt.axhline(cfg.THRESHOLD, linestyle="--", alpha=0.6)
+
+    if len(pos) > 0 and len(neg) > 0:
+        mu_pos, sd_pos = np.mean(pos), np.std(pos)
+        mu_neg, sd_neg = np.mean(neg), np.std(neg)
+        txt = f"Pos μ={mu_pos:.2f}\nσ={sd_pos:.2f}\nNeg μ={mu_neg:.2f}\nσ={sd_neg:.2f}"
+        plt.text(
+            0.65, 0.78, txt,
+            transform=plt.gca().transAxes,
+            bbox=dict(boxstyle="round", facecolor="white", alpha=0.8)
+        )
+
+    plt.tight_layout()
+    plt.show()
+
+def show_ablation_violin_grid(ablation_prob_dict):
+    names = list(ablation_prob_dict.keys())
+    n = len(names)
+    cols = 3
+    rows = int(np.ceil(n / cols))
+
+    plt.figure(figsize=(5 * cols, 4 * rows))
+
+    for i, name in enumerate(names, 1):
+        probs = ablation_prob_dict[name]["probs"]
+        targets = ablation_prob_dict[name]["targets"]
+
+        pos = probs[targets == 1]
+        neg = probs[targets == 0]
+
+        plt.subplot(rows, cols, i)
+        if len(pos) > 0 and len(neg) > 0:
+            plt.violinplot([pos, neg], positions=[1, 2], showmedians=True, widths=0.8)
+        else:
+            plt.text(0.5, 0.5, "Insufficient class variation", ha="center", va="center")
+
+        plt.xticks([1, 2], ["Pos", "Neg"])
+        plt.ylabel("Probs")
+        plt.xlabel("Class")
+        plt.title(name)
+        plt.axhline(cfg.THRESHOLD, linestyle="--", alpha=0.6)
+
+    plt.suptitle("Ablation: Class-Conditioned Probability Distributions", y=1.02)
+    plt.tight_layout()
+    plt.show()
+
+def show_barplot(df, metric, title):
+    plt.figure(figsize=(7, 5))
+    plt.bar(df["variant"], df[metric])
+    plt.xticks(rotation=25, ha="right")
+    plt.ylabel(metric)
+    plt.title(title)
+    plt.tight_layout()
+    plt.show()
+
+# ============================================================
+# TRAINING CORE
+# ============================================================
+
+def train_one_run(train_df, val_df, variant_cfg, title_prefix=""):
+    train_ds = MPSDataset(train_df, cfg, training=True)
+    val_ds = MPSDataset(val_df, cfg, training=False)
+
+    train_loader = DataLoader(
+        train_ds, batch_size=cfg.BATCH_SIZE, shuffle=True,
+        num_workers=cfg.NUM_WORKERS, pin_memory=cfg.PIN_MEMORY
+    )
+    val_loader = DataLoader(
+        val_ds, batch_size=cfg.BATCH_SIZE, shuffle=False,
+        num_workers=cfg.NUM_WORKERS, pin_memory=cfg.PIN_MEMORY
+    )
+
+    model = EnhancedCardioProtoSegNet(**variant_cfg).to(cfg.DEVICE)
+    criterion = DeepSupervisionLoss(cfg)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.LR, weight_decay=cfg.WD)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.EPOCHS)
+    scaler = torch.cuda.amp.GradScaler(enabled=(cfg.AMP and cfg.DEVICE.startswith("cuda")))
+
+    best_score = -1.0
+    best_state = None
+    history = []
+    patience_counter = 0
+
+    for epoch in range(1, cfg.EPOCHS + 1):
+        train_metrics = run_one_epoch(
+            model, train_loader, criterion, optimizer, scaler, cfg.DEVICE, collect_curves=False
+        )
+        with torch.no_grad():
+            val_metrics = run_one_epoch(
+                model, val_loader, criterion, None, None, cfg.DEVICE, collect_curves=True
+            )
+
+        scheduler.step()
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_metrics["loss"],
+            "train_dice": train_metrics["dice"],
+            "train_iou": train_metrics["iou"],
+            "train_acc": train_metrics["acc"],
+            "val_loss": val_metrics["loss"],
+            "val_dice": val_metrics["dice"],
+            "val_iou": val_metrics["iou"],
+            "val_acc": val_metrics["acc"],
+        })
+
+        print(
+            f"{title_prefix}Epoch {epoch:03d} | "
+            f"train_loss={train_metrics['loss']:.4f} train_dice={train_metrics['dice']:.4f} | "
+            f"val_loss={val_metrics['loss']:.4f} val_dice={val_metrics['dice']:.4f}"
+        )
+
+        if val_metrics["dice"] > best_score:
+            best_score = val_metrics["dice"]
+            patience_counter = 0
+            best_state = {
+                "model_state_dict": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
+                "history": history.copy(),
+                "best_val_dice": best_score
+            }
+        else:
+            patience_counter += 1
+            if patience_counter >= cfg.PATIENCE:
+                print(f"{title_prefix}Early stopping triggered.")
+                break
+
+    history_df = pd.DataFrame(history)
+    show_curve_plot(history_df, title_prefix=title_prefix)
+
+    if best_state is not None:
+        model.load_state_dict(best_state["model_state_dict"])
+
+    with torch.no_grad():
+        val_metrics = run_one_epoch(
+            model, val_loader, criterion, None, None, cfg.DEVICE, collect_curves=True
+        )
+
+    roc_auc, pr_auc = show_roc_pr_plots(val_metrics["probs"], val_metrics["targets"], title_prefix=title_prefix)
+    show_probability_histogram(val_metrics["probs"], val_metrics["targets"], title_prefix=title_prefix)
+    show_calibration_plot(val_metrics["probs"], val_metrics["targets"], title_prefix=title_prefix)
+    show_class_conditioned_violin(
+        val_metrics["probs"],
+        val_metrics["targets"],
+        title=f"{title_prefix}Class-Conditioned Probability Distributions"
+    )
+
+    return {
+        "dice": val_metrics["dice"],
+        "iou": val_metrics["iou"],
+        "acc": val_metrics["acc"],
+        "roc_auc": roc_auc,
+        "pr_auc": pr_auc,
+        "probs": val_metrics["probs"],
+        "targets": val_metrics["targets"],
+        "history_df": history_df
+    }
+
+# ============================================================
+# PROPOSED MODEL CV
+# ============================================================
+
+PROPOSED_MODEL = {
+    "base": 24,
+    "use_residual": True,
+    "use_prototype": True,
+    "wider": False,
+    "deeper": False
+}
+
+def run_proposed_cross_validation(df):
+    print("\n" + "="*80)
+    print("Running 5-Fold Cross-Validation for Proposed Model Only")
+    print("="*80)
+
+    kf = KFold(n_splits=cfg.N_FOLDS, shuffle=True, random_state=cfg.SEED)
+    ids = df["patient_id"].values
+
+    fold_results = []
+    fold_idx = 1
+
+    for train_idx, val_idx in kf.split(ids):
+        print(f"\n{'='*25} Proposed Model | Fold {fold_idx}/{cfg.N_FOLDS} {'='*25}")
+        train_df = df.iloc[train_idx].reset_index(drop=True)
+        val_df = df.iloc[val_idx].reset_index(drop=True)
+
+        summary = train_one_run(
+            train_df, val_df, PROPOSED_MODEL,
+            title_prefix=f"Proposed Fold {fold_idx} - "
+        )
+        summary["fold"] = fold_idx
+        fold_results.append(summary)
+
+        fold_idx += 1
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    summary_df = pd.DataFrame([
+        {k: v for k, v in r.items() if k not in ["probs", "targets", "history_df"]}
+        for r in fold_results
+    ])
+
+    mean_row = {
+        "fold": "mean",
+        "dice": summary_df["dice"].mean(),
+        "iou": summary_df["iou"].mean(),
+        "acc": summary_df["acc"].mean(),
+        "roc_auc": summary_df["roc_auc"].mean(),
+        "pr_auc": summary_df["pr_auc"].mean(),
+    }
+    std_row = {
+        "fold": "std",
+        "dice": summary_df["dice"].std(),
+        "iou": summary_df["iou"].std(),
+        "acc": summary_df["acc"].std(),
+        "roc_auc": summary_df["roc_auc"].std(),
+        "pr_auc": summary_df["pr_auc"].std(),
+    }
+
+    summary_with_stats = pd.concat([summary_df, pd.DataFrame([mean_row, std_row])], ignore_index=True)
+
+    print("\nProposed Model Cross-Validation Summary:")
+    print(summary_with_stats)
+
+    agg_probs = np.concatenate([r["probs"] for r in fold_results if len(r["probs"]) > 0])
+    agg_targets = np.concatenate([r["targets"] for r in fold_results if len(r["targets"]) > 0])
+
+    show_roc_pr_plots(agg_probs, agg_targets, title_prefix="Proposed CV Aggregated - ")
+    show_probability_histogram(agg_probs, agg_targets, title_prefix="Proposed CV Aggregated - ")
+    show_calibration_plot(agg_probs, agg_targets, title_prefix="Proposed CV Aggregated - ")
+    show_class_conditioned_violin(
+        agg_probs, agg_targets,
+        title="Proposed CV Aggregated - Class-Conditioned Probability Distributions"
+    )
+
+    return summary_with_stats
+
+# ============================================================
+# ABLATION SETTINGS (NO CV)
+# ============================================================
+
+ABLATIONS = {
+    "No Residual":   {"base": 24, "use_residual": False, "use_prototype": True,  "wider": False, "deeper": False},
+    "Wider Network": {"base": 24, "use_residual": True,  "use_prototype": True,  "wider": True,  "deeper": False},
+    "No Prototype":  {"base": 24, "use_residual": True,  "use_prototype": False, "wider": False, "deeper": False},
+    "Deeper Network":{"base": 24, "use_residual": True,  "use_prototype": True,  "wider": False, "deeper": True},
+}
+
+def run_ablation_holdout(df):
+    print("\n" + "="*80)
+    print("Running Ablation Study with Single Holdout Split Only")
+    print("="*80)
+
+    train_df, val_df = train_test_split(
+        df,
+        test_size=cfg.HOLDOUT_VAL_SIZE,
+        random_state=cfg.SEED,
+        shuffle=True
+    )
+
+    train_df = train_df.reset_index(drop=True)
+    val_df = val_df.reset_index(drop=True)
+
+    print(f"Holdout training samples  : {len(train_df)}")
+    print(f"Holdout validation samples: {len(val_df)}")
+
+    all_results = []
+    ablation_probs = {}
+
+    # include proposed model in ablation comparison if you want
+    ablation_variants = {"Proposed Model": PROPOSED_MODEL, **ABLATIONS}
+
+    for variant_name, variant_cfg in ablation_variants.items():
+        print(f"\n{'='*25} Ablation | {variant_name} {'='*25}")
+        summary = train_one_run(
+            train_df, val_df, variant_cfg,
+            title_prefix=f"{variant_name} - "
+        )
+
+        mean_metrics = {
+            "variant": variant_name,
+            "dice": summary["dice"],
+            "iou": summary["iou"],
+            "acc": summary["acc"],
+            "roc_auc": summary["roc_auc"],
+            "pr_auc": summary["pr_auc"],
+        }
+        all_results.append(mean_metrics)
+        ablation_probs[variant_name] = {
+            "probs": summary["probs"],
+            "targets": summary["targets"]
+        }
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    results_df = pd.DataFrame(all_results)
+
+    print("\nAblation Summary (Single Holdout Split):")
+    print(results_df)
+
+    show_barplot(results_df, "dice", "Ablation Comparison - Dice")
+    show_barplot(results_df, "iou", "Ablation Comparison - IoU")
+    show_barplot(results_df, "acc", "Ablation Comparison - Pixel Accuracy")
+    show_barplot(results_df, "roc_auc", "Ablation Comparison - ROC-AUC")
+    show_barplot(results_df, "pr_auc", "Ablation Comparison - PR-AUC")
+    show_ablation_violin_grid(ablation_probs)
+
+    return results_df
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    print("Building dataframe...")
+    df = build_dataframe(cfg)
+
+    proposed_cv_summary = run_proposed_cross_validation(df)
+    ablation_summary = run_ablation_holdout(df)
+
+    print("\n" + "="*80)
+    print("FINAL RESULTS")
+    print("="*80)
+
+    print("\nProposed Model (5-Fold CV):")
+    print(proposed_cv_summary)
+
+    print("\nAblation Study (Single Holdout Split):")
+    print(ablation_summary)
+
+if __name__ == "__main__":
+    main()
